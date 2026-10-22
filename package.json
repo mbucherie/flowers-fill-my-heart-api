@@ -17,6 +17,7 @@
   },
   "overrides": {
     "qs": "6.16.0",
-    "proxy-addr": "2.0.8"
+    "proxy-addr": "2.0.8",
+    "follow-redirects": "1.16.1"
   }
 }
