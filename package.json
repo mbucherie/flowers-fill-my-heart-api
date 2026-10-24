@@ -9,11 +9,12 @@
   "dependencies": {
     "@paypal/paypal-server-sdk": "^2.5.0",
     "bcrypt": "^6.0.0",
+    "body-parser": "^2.4.0",
     "cors": "^2.8.5",
     "dotenv": "^17.2.1",
     "express": "^5.1.0",
     "mysql2": "^3.14.4",
-    "nodemailer": "^10.0.10"
+    "nodemailer": "^10.1.4"
   },
   "overrides": {
     "qs": "6.16.0",
