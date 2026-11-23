@@ -959,7 +959,14 @@ router.get("/me", requireAuth, async (req, res) => {
          subscription_status,
          subscription_start_date,
          subscription_end_date,
-         subscription_cancelled_date
+         subscription_cancelled_date,
+         (
+           SELECT MAX(pag.expires_at)
+           FROM premium_access_grants pag
+           WHERE pag.user_id = users.id
+             AND pag.starts_at <= UTC_TIMESTAMP(3)
+             AND pag.expires_at > UTC_TIMESTAMP(3)
+         ) AS promotional_access_expires_at
        FROM users
        WHERE id = ?
        LIMIT 1`,
@@ -988,7 +995,12 @@ router.get("/me", requireAuth, async (req, res) => {
         subscriptionStartDate: user.subscription_start_date,
         subscriptionEndDate: user.subscription_end_date,
         subscriptionCancelledDate:
-          user.subscription_cancelled_date
+          user.subscription_cancelled_date,
+        hasPromotionalAccess: Boolean(
+          user.promotional_access_expires_at
+        ),
+        promotionalAccessExpiresAt:
+          user.promotional_access_expires_at
       }
     });
   } catch (error) {
@@ -996,6 +1008,208 @@ router.get("/me", requireAuth, async (req, res) => {
 
     return res.status(500).json({
       error: "Unable to retrieve account information."
+    });
+  }
+});
+
+router.get("/promotion", async (req, res) => {
+  try {
+    const [promotions] = await pool.query(
+      `SELECT
+         promotion_key,
+         name,
+         marketing_message,
+         timezone_name,
+         starts_at,
+         ends_at,
+         duration_days,
+         CASE
+           WHEN starts_at <= UTC_TIMESTAMP(3)
+             AND ends_at > UTC_TIMESTAMP(3)
+           THEN 1
+           ELSE 0
+         END AS is_available
+       FROM promotions
+       WHERE is_active = 1
+         AND ends_at > UTC_TIMESTAMP(3)
+       ORDER BY starts_at ASC
+       LIMIT 1`
+    );
+
+    if (promotions.length === 0) {
+      return res.status(200).json({ promotion: null });
+    }
+
+    const promotion = promotions[0];
+
+    return res.status(200).json({
+      promotion: {
+        promotionKey: promotion.promotion_key,
+        name: promotion.name,
+        marketingMessage: promotion.marketing_message,
+        timezone: promotion.timezone_name,
+        startsAt: promotion.starts_at,
+        endsAt: promotion.ends_at,
+        durationDays: promotion.duration_days,
+        isAvailable: Boolean(promotion.is_available)
+      }
+    });
+  } catch (error) {
+    console.error("PROMOTION LOOKUP ERROR:", error);
+
+    return res.status(500).json({
+      error: "Unable to retrieve promotion information."
+    });
+  }
+});
+
+router.post("/promotion/activate", requireAuth, async (req, res) => {
+  const connection = await pool.getConnection();
+  let transactionStarted = false;
+
+  try {
+    await connection.beginTransaction();
+    transactionStarted = true;
+
+    const [users] = await connection.query(
+      `SELECT id, email_confirmed_at
+       FROM users
+       WHERE id = ?
+       LIMIT 1
+       FOR UPDATE`,
+      [req.user.id]
+    );
+
+    if (users.length === 0) {
+      await connection.rollback();
+      transactionStarted = false;
+      connection.release();
+
+      return res.status(404).json({
+        error: "Account not found."
+      });
+    }
+
+    if (!users[0].email_confirmed_at) {
+      await connection.rollback();
+      transactionStarted = false;
+      connection.release();
+
+      return res.status(403).json({
+        error: "Please confirm your email address before activating this offer.",
+        code: "EMAIL_NOT_CONFIRMED"
+      });
+    }
+
+    const [promotions] = await connection.query(
+      `SELECT id, duration_days
+       FROM promotions
+       WHERE promotion_key = ?
+         AND is_active = 1
+         AND starts_at <= UTC_TIMESTAMP(3)
+         AND ends_at > UTC_TIMESTAMP(3)
+       LIMIT 1
+       FOR UPDATE`,
+      ["black-friday-christmas-2026"]
+    );
+
+    if (promotions.length === 0) {
+      await connection.rollback();
+      transactionStarted = false;
+      connection.release();
+
+      return res.status(409).json({
+        error: "This promotion is not currently available."
+      });
+    }
+
+    const [existingClaims] = await connection.query(
+      `SELECT id
+       FROM public_promotion_claims
+       WHERE user_id = ?
+       LIMIT 1`,
+      [req.user.id]
+    );
+
+    if (existingClaims.length > 0) {
+      await connection.rollback();
+      transactionStarted = false;
+      connection.release();
+
+      return res.status(409).json({
+        error: "This account has already claimed a public promotion.",
+        code: "PUBLIC_PROMOTION_ALREADY_CLAIMED"
+      });
+    }
+
+    const promotion = promotions[0];
+
+    const [claimResult] = await connection.query(
+      `INSERT INTO public_promotion_claims
+        (promotion_id, user_id, claimed_at)
+       VALUES (?, ?, UTC_TIMESTAMP(3))`,
+      [promotion.id, req.user.id]
+    );
+
+    const [grantResult] = await connection.query(
+      `INSERT INTO premium_access_grants
+        (user_id, public_claim_id, starts_at, expires_at, created_at)
+       VALUES (
+         ?, ?,
+         UTC_TIMESTAMP(3),
+         DATE_ADD(UTC_TIMESTAMP(3), INTERVAL ? DAY),
+         UTC_TIMESTAMP(3)
+       )`,
+      [
+        req.user.id,
+        claimResult.insertId,
+        promotion.duration_days
+      ]
+    );
+
+    const [grants] = await connection.query(
+      `SELECT DATE_FORMAT(
+         expires_at,
+         '%Y-%m-%dT%H:%i:%s.%fZ'
+       ) AS expires_at_utc
+       FROM premium_access_grants
+       WHERE id = ?
+       LIMIT 1`,
+      [grantResult.insertId]
+    );
+
+    await connection.commit();
+    transactionStarted = false;
+    connection.release();
+
+    return res.status(200).json({
+      message: "Your free Premium access has been activated.",
+      hasPromotionalAccess: true,
+      promotionalAccessExpiresAt: grants[0].expires_at_utc
+    });
+
+  } catch (error) {
+    if (transactionStarted) {
+      try {
+        await connection.rollback();
+      } catch (rollbackError) {
+        console.error("PROMOTION ACTIVATION ROLLBACK ERROR:", rollbackError);
+      }
+    }
+
+    connection.release();
+
+    if (error.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({
+        error: "This account has already claimed a public promotion.",
+        code: "PUBLIC_PROMOTION_ALREADY_CLAIMED"
+      });
+    }
+
+    console.error("PROMOTION ACTIVATION ERROR:", error);
+
+    return res.status(500).json({
+      error: "Unable to activate this promotion."
     });
   }
 });
