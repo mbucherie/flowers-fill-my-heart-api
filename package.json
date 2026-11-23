@@ -17,8 +17,8 @@
     "nodemailer": "^10.1.4"
   },
   "overrides": {
-    "qs": "6.16.0",
+    "qs": "6.16.1",
     "proxy-addr": "2.0.8",
-    "follow-redirects": "1.16.1"
+    "follow-redirects": "1.16.2"
   }
 }
