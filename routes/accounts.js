@@ -603,6 +603,8 @@ router.post("/request-password-reset", async (req, res) => {
 
     const user = users[0];
 
+
+
     const resetToken = crypto.randomBytes(32).toString("hex");
 
     const resetTokenHash = crypto
@@ -898,7 +900,7 @@ if (!user.email_confirmed_at) {
 
     return res.status(500).json({
       error: "Unable to log in."
-  
+
    });
 
   }
@@ -945,6 +947,7 @@ if (!user.email_confirmed_at) {
 });
 
 router.get("/me", requireAuth, async (req, res) => {
+
   try {
     const [users] = await pool.query(
       `SELECT
@@ -981,6 +984,30 @@ router.get("/me", requireAuth, async (req, res) => {
 
     const user = users[0];
 
+    const [giftCodeRedemptions] = await pool.query(
+      `SELECT
+         DATE_FORMAT(
+           r.redeemed_at,
+           '%Y-%m-%dT%H:%i:%s.%fZ'
+         ) AS redeemedAt,
+         DATE_FORMAT(
+           pag.starts_at,
+           '%Y-%m-%dT%H:%i:%s.%fZ'
+         ) AS startsAt,
+         DATE_FORMAT(
+           pag.expires_at,
+           '%Y-%m-%dT%H:%i:%s.%fZ'
+         ) AS expiresAt,
+         pc.duration_days AS durationDays
+       FROM promo_code_redemptions r
+       JOIN promo_codes pc
+         ON pc.id = r.promo_code_id
+       JOIN premium_access_grants pag
+         ON pag.promo_code_redemption_id = r.id
+       WHERE r.user_id = ?
+       ORDER BY r.redeemed_at DESC, r.id DESC`,
+      [req.user.id]
+    );
     return res.status(200).json({
       user: {
         accountNumber: user.account_number,
@@ -1000,7 +1027,9 @@ router.get("/me", requireAuth, async (req, res) => {
           user.promotional_access_expires_at
         ),
         promotionalAccessExpiresAt:
-          user.promotional_access_expires_at
+          user.promotional_access_expires_at,
+        giftCodeRedemptions
+
       }
     });
   } catch (error) {
@@ -1210,6 +1239,188 @@ router.post("/promotion/activate", requireAuth, async (req, res) => {
 
     return res.status(500).json({
       error: "Unable to activate this promotion."
+    });
+  }
+});
+
+
+router.post("/gift-code/redeem", requireAuth, async (req, res) => {
+  const suppliedCode = req.body && req.body.code;
+
+  if (
+    typeof suppliedCode !== "string" ||
+    suppliedCode.trim().length < 8 ||
+    suppliedCode.trim().length > 80
+  ) {
+    return res.status(400).json({
+      error: "Please enter a valid gift code."
+    });
+  }
+
+  const normalizedCode = suppliedCode.trim().toUpperCase();
+  const codeHash = crypto
+    .createHash("sha256")
+    .update(normalizedCode, "utf8")
+    .digest("hex");
+
+  const connection = await pool.getConnection();
+  let transactionStarted = false;
+
+  try {
+    await connection.beginTransaction();
+    transactionStarted = true;
+
+    const [users] = await connection.query(
+      `SELECT id, email_confirmed_at
+       FROM users
+       WHERE id = ?
+       LIMIT 1
+       FOR UPDATE`,
+      [req.user.id]
+    );
+
+    if (users.length === 0) {
+      const error = new Error("Account not found.");
+      error.status = 404;
+      throw error;
+    }
+
+    if (!users[0].email_confirmed_at) {
+      const error = new Error(
+        "Please confirm your email address before redeeming a gift code."
+      );
+      error.status = 403;
+      error.code = "EMAIL_NOT_CONFIRMED";
+      throw error;
+    }
+
+    const [codes] = await connection.query(
+      `SELECT
+         id,
+         duration_days,
+         is_active,
+         (valid_from <= UTC_TIMESTAMP(3)) AS has_started,
+         (valid_until > UTC_TIMESTAMP(3)) AS not_expired
+       FROM promo_codes
+       WHERE code_hash = ?
+       LIMIT 1
+       FOR UPDATE`,
+      [codeHash]
+    );
+
+    if (codes.length === 0) {
+      const error = new Error("This gift code is not valid.");
+      error.status = 404;
+      throw error;
+    }
+
+    const giftCode = codes[0];
+
+    if (
+      !giftCode.is_active ||
+      !giftCode.has_started ||
+      !giftCode.not_expired
+    ) {
+      const error = new Error(
+        "This gift code is not currently available."
+      );
+      error.status = 409;
+      throw error;
+    }
+
+    const [existingRedemptions] = await connection.query(
+      `SELECT id
+       FROM promo_code_redemptions
+       WHERE promo_code_id = ?
+       LIMIT 1`,
+      [giftCode.id]
+    );
+
+    if (existingRedemptions.length > 0) {
+      const error = new Error(
+        "This gift code has already been redeemed."
+      );
+      error.status = 409;
+      error.code = "GIFT_CODE_ALREADY_REDEEMED";
+      throw error;
+    }
+
+    const [redemptionResult] = await connection.query(
+      `INSERT INTO promo_code_redemptions
+        (promo_code_id, user_id, redeemed_at)
+       VALUES (?, ?, UTC_TIMESTAMP(3))`,
+      [giftCode.id, req.user.id]
+    );
+
+    const [grantResult] = await connection.query(
+      `INSERT INTO premium_access_grants
+        (user_id, promo_code_redemption_id, starts_at, expires_at, created_at)
+       VALUES (
+         ?, ?,
+         UTC_TIMESTAMP(3),
+         DATE_ADD(UTC_TIMESTAMP(3), INTERVAL ? DAY),
+         UTC_TIMESTAMP(3)
+       )`,
+      [
+        req.user.id,
+        redemptionResult.insertId,
+        giftCode.duration_days
+      ]
+    );
+
+    const [grants] = await connection.query(
+      `SELECT DATE_FORMAT(
+         expires_at,
+         '%Y-%m-%dT%H:%i:%s.%fZ'
+       ) AS expires_at_utc
+       FROM premium_access_grants
+       WHERE id = ?
+       LIMIT 1`,
+      [grantResult.insertId]
+    );
+
+    await connection.commit();
+    transactionStarted = false;
+    connection.release();
+
+    return res.status(200).json({
+      message: "Your gift Premium access has been activated.",
+      hasPromotionalAccess: true,
+      promotionalAccessExpiresAt: grants[0].expires_at_utc
+    });
+
+  } catch (error) {
+    if (transactionStarted) {
+      try {
+        await connection.rollback();
+      } catch (rollbackError) {
+        console.error(
+          "GIFT CODE REDEMPTION ROLLBACK ERROR:",
+          rollbackError
+        );
+      }
+    }
+
+    connection.release();
+
+    if (error.status) {
+      return res.status(error.status).json({
+        error: error.message,
+        ...(error.code ? { code: error.code } : {})
+      });
+    }
+
+    if (error.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({
+        error: "This gift code has already been redeemed.",
+        code: "GIFT_CODE_ALREADY_REDEEMED"
+      });
+    }
+
+    console.error("GIFT CODE REDEMPTION ERROR:", error);
+
+    return res.status(500).json({
+      error: "Unable to redeem this gift code."
     });
   }
 });
